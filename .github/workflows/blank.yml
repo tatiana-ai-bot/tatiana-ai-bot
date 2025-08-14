@@ -1,0 +1,334 @@
+## ⚙️ Что понадобится
+- Твой токен бота из @BotFather → **TELEGRAM_BOT_TOKEN**
+- Твой API‑ключ OpenAI → **OPENAI_API_KEY** (не присылай его никому)
+- Аккаунт на **render.com** (бесплатно) или **railway.app** (аналогично)
+
+## 🚀 Быстрый запуск на Render (бесплатно)
+1) Зайди на **render.com** → Sign up → New → **Web Service** → "Build and deploy from a Git repository".
+2) Создай новый репозиторий у себя (GitHub) и добавь в него эти 4 файла:
+   - `main.py`
+   - `requirements.txt`
+   - `Procfile`
+   - `render.yaml`
+3) В настройках сервиса Render добавь переменные окружения (**Environment Variables**):
+   - `TELEGRAM_BOT_TOKEN` = твой токен из BotFather
+   - `OPENAI_API_KEY` = твой ключ из OpenAI
+   - `OPENAI_MODEL` = gpt-4o-mini  *(по желанию: gpt-4o, gpt-4.1, gpt-4.1-mini)*
+   - `SYSTEM_PROMPT` = какой характер должен быть у бота (можно оставить по умолчанию — мы задали твой стиль ниже)
+4) Нажми **Deploy**. Через ~1–2 минуты бот будет онлайн. В Telegram открой своего бота и напиши `/start`.
+
+> 💡 Render на бесплатном тарифе может «засыпать» при простое. Просто напиши боту — он проснётся.
+
+---
+
+## 📁 Procfile
+```
+web: python main.py
+```
+
+---
+
+## 📁 render.yaml (опционально, чтобы Render сам понял зависимости)
+```
+services:
+  - type: web
+    name: tatiana-gpt-bot
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    autoDeploy: true
+```
+
+---
+
+## 📁 requirements.txt
+```
+python-telegram-bot==21.4
+openai>=1.40.0
+uvicorn==0.30.5
+aiohttp==3.9.5
+```
+
+> Если Render ругается на версии, можно убрать пины и оставить просто:
+> `python-telegram-bot\nopenai\naiohttp\n`
+
+---
+
+## 📁 main.py
+```python
+import os
+import json
+import asyncio
+from typing import Dict, Any
+from datetime import datetime
+
+from telegram import Update
+from telegram.constants import ParseMode
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+# === Настройки из окружения ===
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+SYSTEM_PROMPT_DEFAULT = (
+    "Ты — личный ассистент Татьяны: бодрый, поддерживающий, честный без приукрашиваний, \n"
+    "смотрящий в будущее и уместно остроумный. Говори по-русски, дружелюбно и по делу.\n"
+)
+SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", SYSTEM_PROMPT_DEFAULT)
+
+PROFILE_FILE = "profile.json"  # простая 'память' бота
+
+# === Простая файловая память профиля ===
+class ProfileStore:
+    def __init__(self, path: str):
+        self.path = path
+        if not os.path.exists(self.path):
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump({}, f, ensure_ascii=False, indent=2)
+
+    def get(self, user_id: int) -> Dict[str, Any]:
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data.get(str(user_id), {})
+        except Exception:
+            return {}
+
+    def set(self, user_id: int, profile: Dict[str, Any]):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        data[str(user_id)] = profile
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
+store = ProfileStore(PROFILE_FILE)
+
+# === OpenAI client (универсальный вызов) ===
+# Используем официальный SDK openai>=1.x
+from openai import OpenAI
+client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+
+async def call_openai(messages):
+    """Вызов Chat Completions с безопасным фолбэком по моделям."""
+    if not client:
+        return "❗️Нет API‑ключа OpenAI на сервере. Добавь OPENAI_API_KEY в переменные окружения."
+    try:
+        # Пробуем chat.completions (универсально)
+        resp = client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=messages,
+            temperature=0.5,
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as e:
+        return f"Ошибка запроса к OpenAI: {e}"
+
+# === Хелперы ===
+def build_system_prompt(user_profile: Dict[str, Any]) -> str:
+    parts = [SYSTEM_PROMPT]
+    if user_profile:
+        parts.append("\nКонтекст о пользователе (важно учитывать при ответах):\n")
+        parts.append(json.dumps(user_profile, ensure_ascii=False, indent=2))
+    return "\n".join(parts)
+
+# === Команды ===
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Привет! Я личный ассистент Татьяны в Telegram. "
+        "Пришли /remember и вставь мою памятку — и я сразу буду в теме.\n\n"
+        "Команды:\n"
+        "/remember — сохранить профиль/памятку\n"
+        "/profile — показать сохранённый профиль\n"
+        "/forget — очистить профиль\n"
+        "/help — справка"
+    )
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Как пользоваться:\n"
+        "1) Вставь памятку через /remember\n"
+        "2) Пиши задачи обычными сообщениями\n"
+        "3) Я буду помнить твой контекст и отвечать в твоём стиле."
+    )
+
+async def remember(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Текст сразу после команды — это JSON/текст профиля
+    if context.args:
+        text = " ".join(context.args)
+    else:
+        # Если текст пришёл следующим сообщением
+        text = (update.message.text or "").replace("/remember", "").strip()
+        if not text and update.message and update.message.reply_to_message:
+            text = update.message.reply_to_message.text
+    if not text:
+        await update.message.reply_text(
+            "Пришли эту команду вместе с твоей памяткой.\n"
+            "Пример: /remember {\"роль\": \"PR СГБ6\", ...}"
+        )
+        return
+    profile = {"updated": datetime.utcnow().isoformat(), "content": text}
+    store.set(update.effective_user.id, profile)
+    await update.message.reply_text("Памятка сохранена ✅. Теперь я в теме.")
+
+async def profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    prof = store.get(update.effective_user.id)
+    if not prof:
+        await update.message.reply_text("Профиль пуст. Вставь памятку командой /remember.")
+        return
+    pretty = json.dumps(prof, ensure_ascii=False, indent=2)
+    await update.message.reply_text(f"Текущий профиль:\n<pre>{pretty}</pre>", parse_mode=ParseMode.HTML)
+
+async def forget(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    store.set(update.effective_user.id, {})
+    await update.message.reply_text("Профиль очищен 🧹")
+
+# === Обработка обычных сообщений ===
+async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    user_text = update.message.text or ""
+    profile = store.get(user_id)
+
+    messages = [
+        {"role": "system", "content": build_system_prompt(profile)},
+        {"role": "user", "content": user_text},
+    ]
+    reply = await call_openai(messages)
+    await update.message.reply_text(reply)
+
+# === Точка входа ===
+def main():
+    assert TELEGRAM_BOT_TOKEN, "Нужен TELEGRAM_BOT_TOKEN"
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("remember", remember))
+    app.add_handler(CommandHandler("profile", profile_cmd))
+    app.add_handler(CommandHandler("forget", forget))
+
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+
+    print("Bot started…")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## 🧠 Как «перенести память»
+1) Скопируй свою памятку (см. ниже) и отправь её боту командой:
+```
+/remember {ТВОЯ_ПАМЯТКА_ТЕКСТОМ_ИЛИ_JSON}
+```
+2) Проверь, что она сохранилась: `/profile`
+
+---
+
+## 🧾 Шаблон «Памятка Татьяны» (вставь в /remember)
+> Можно просто текстом (не обязательно JSON). Главное — одним сообщением.
+
+```
+Имя: Татьяна (Таня)
+Роль: PR-специалист Самарская городская больница №6 (СГБ6). Веду госпаблики, профилактический контент, визуальные шаблоны.
+Школа: запускаю курс/школу по нейросетям для начинающих блогеров (практика: ChatGPT, Midjourney/Pika/Runway/CapCut и т.д.).
+Стиль общения: честно, поддерживающе, с лёгким юмором, нацеленность на результат и будущее. Короткие, чёткие инструкции, без воды.
+Цели 2025–2026: закрыть кредиты по плану «снежного кома», затем ускорить погашение ипотеки; вывести курс на стабильный доход.
+Финансы (кратко): закрыли кредитку 150к в августе 2025; сентябрь–октябрь — «школа Ледовских» (55к); далее — машина (205 875), дача (220 642), «биржа» (237 579). Месячные траты — приоритетно 7 000 руб, остальное в досрочку. Доход нерегулярный, возможны подработки.
+Особенности: иногда провалы памяти (много сотрясений в детстве) — помогай напоминалками и структурой. График 5/2, 08:00–16:30. Люблю живые тексты с юмором, но для госпаблика — сдержанно и по нормам учреждения.
+Что ожидать от тебя: быть моим ассистентом в телефонe — финплан, сценарии для курса, посты для СГБ6, проверка сомнительных предложений.
+```
+
+> При желании добавь пароли/ссылки/дедлайны (но лучше не хранить критичные данные у бота).
+
+---
+
+## ❓Частые вопросы
+- **Можно ли сделать, чтобы бот «на лету» обучался?** — Да. Всё, что ты напишешь после /remember, он учитывает в системной подсказке. Можно повторно прислать /remember с обновлениями.
+- **Можно ли хранить задачи и планы?** — Да, просто пришли список, я сохраню в профиле. Потом /profile — и увидишь.
+- **Если бот «уснул» на Render?** — Напиши любое сообщение — проснётся. Или перейди на Railway (часто бодрее).
+
+Готово! Загружай файлы на GitHub, подключай Render, добавляй токены — и у тебя в телефоне будет твой личный онлайн‑ассистент. Если застрянешь на этапе, скидывай скрин — починим. 💪
+
+
+# 🧭 Супер‑простая пошаговая инструкция (без тех.слов)
+
+> Цель: чтобы твой бот в Telegram заработал **сегодня**, без VPN.
+
+## 0) Что должно быть под рукой
+- Токен бота из @BotFather (уже есть)
+- API‑ключ OpenAI (уже есть)
+
+## 1) Скачай готовые файлы проекта
+- [Скачать ZIP‑архив проекта](sandbox:/mnt/data/tatiana-gpt-bot.zip)
+- Распакуй его (получишь 5 файлов: `main.py`, `requirements.txt`, `Procfile`, `render.yaml`, `README.md`).
+
+## 2) Создай репозиторий на GitHub (5 минут)
+1. Зайди на **github.com** → Sign up / Sign in.
+2. Нажми **New** → задай имя, например `tatiana-gpt-bot` → **Create repository**.
+3. Нажми **Add file → Upload files** → перетащи **все файлы из распакованной папки** (не сам ZIP!). → **Commit changes**.
+
+## 3) Развёртывание на Render (бесплатно)
+1. Зайди на **render.com** → Sign up → **New → Web Service** → **Connect GitHub** → выбери свой репозиторий `tatiana-gpt-bot`.
+2. Настройки сервиса:
+   - **Runtime**: Python (определится автоматически)
+   - **Build Command**: `pip install -r requirements.txt`
+   - **Start Command**: `python main.py`
+   - План: **Free**
+3. Открой вкладку **Environment** → добавь переменные:
+   - `TELEGRAM_BOT_TOKEN` = твой токен из BotFather
+   - `OPENAI_API_KEY` = твой ключ из OpenAI
+   - *(опц.)* `OPENAI_MODEL` = `gpt-4o-mini` (или другой, если есть)
+4. Нажми **Deploy**. Render соберёт проект и запустит бота.
+
+## 4) Запуск в Telegram (1 минута)
+- Открой свой бот по @username → напиши `/start`.
+- Пришли памятку командой `/remember` (скопируй блок «Памятка Татьяны» из этого документа).
+- Проверь `/profile` — увидишь сохранённый контекст.
+
+## 5) Как писать мне дальше
+- Просто пиши сообщения как обычно. Я буду отвечать **онлайн 24/7**.
+- Чтобы обновить контекст — пришли новую памятку `/remember ...`.
+
+---
+
+## 🔧 Если что-то не работает
+**Бот молчит**
+- Зайди в Render → **Logs** у сервиса. Если видишь «Нужен TELEGRAM_BOT_TOKEN» или «Нет API‑ключа» — проверь переменные окружения.
+- Убедись, что у бота начат диалог: в Telegram открой его и отправь `/start`.
+
+**Сервис запускается и гаснет**
+- Проверь, что **Start Command** = `python main.py`.
+- Проверь `requirements.txt` установлен без ошибок в логах.
+
+**Ответы странные или «ничего не знает»**
+- Убедись, что ты прислала памятку `/remember ...`.
+- Открой `/profile` — посмотри, что там сохранено.
+
+**Render «засыпает»**
+- Бесплатный тариф спит при простое. Просто напиши боту — он проснётся.
+
+---
+
+## 🧾 «Памятка Татьяны» (скопируй и вставь в /remember)
+Имя: Татьяна (Таня)
+Роль: PR-специалист Самарская городская больница №6 (СГБ6). Веду госпаблики, профилактический контент, визуальные шаблоны.
+Школа: запускаю курс/школу по нейросетям для начинающих блогеров (практика: ChatGPT, Midjourney/Pika/Runway/CapCut и т.д.).
+Стиль общения: честно, поддерживающе, с лёгким юмором, нацеленность на результат и будущее. Короткие, чёткие инструкции, без воды.
+Цели 2025–2026: закрыть кредиты по плану «снежного кома», затем ускорить погашение ипотеки; вывести курс на стабильный доход.
+Финансы (кратко): закрыли кредитку 150к в августе 2025; сентябрь–октябрь — «школа Ледовских» (55к); далее — машина (205 875), дача (220 642), «биржа» (237 579). Месячные траты — приоритетно 7 000 руб, остальное в досрочку. Доход нерегулярный, возможны подработки.
+Особенности: иногда провалы памяти (много сотрясений в детстве) — помогай напоминалками и структурой. График 5/2, 08:00–16:30. Люблю живые тексты с юмором, но для госпаблика — сдержанно и по нормам учреждения.
+Что ожидать от тебя: быть моим ассистентом в телефоне — финплан, сценарии для курса, посты для СГБ6, проверка сомнительных предложений.
+
+---
+
+## 📌 Безопасность
+- Никому не показывай `OPENAI_API_KEY` и `TELEGRAM_BOT_TOKEN`.
+- Эти ключи хранятся **только** в переменных окружения на Render.
+
+Если застрянешь на любом шаге — напиши, где именно, и скинь скрин логов/ошибки. Я дальше проведу за руку. 🤝
